@@ -32,6 +32,11 @@ def main():
         '](docs/game-support.md)', '](游戏支持说明.md)').replace(
         '](docs/development.md)',
         '](https://github.com/Monkeysama/MMTR-Workbench/blob/main/docs/development.md)'), encoding='utf-8')
+    # RE9 详细支持记录使用仓库入口，便携包中的链接保持可访问。
+    support = dest / '游戏支持说明.md'
+    support.write_text(support.read_text(encoding='utf-8').replace(
+        '](re9-support.md)',
+        '](https://github.com/Monkeysama/MMTR-Workbench/blob/main/docs/re9-support.md)'), encoding='utf-8')
     # 配置只随便携包交付，不改客户端全局设置；移动文件夹后需更新command。
     configuration = {'mcpServers': {'mmtr-workbench': {
         'command': args.mcp_command or str((dest / 'mmtr-core.exe').resolve()), 'args': ['--mcp']}}}

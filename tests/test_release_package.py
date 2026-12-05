@@ -66,7 +66,7 @@ class PortablePackageConsoleTests(unittest.TestCase):
                 '[MCP](docs/workbench-mcp.md)\n[游戏](docs/game-support.md)\n[开发](docs/development.md)',
                 encoding='utf-8')
             (root / 'docs' / 'workbench-mcp.md').write_text('中文说明\n[游戏](game-support.md)', encoding='utf-8')
-            (root / 'docs' / 'game-support.md').write_text('游戏支持表', encoding='utf-8')
+            (root / 'docs' / 'game-support.md').write_text('游戏支持表\n[RE9](re9-support.md)', encoding='utf-8')
             buffer = io.BytesIO()
             stream = io.TextIOWrapper(buffer, encoding='cp1252', errors='strict')
             with patch.object(package_editor, 'ROOT', root), patch('sys.argv', ['package_editor.py']), redirect_stdout(stream):
@@ -77,7 +77,8 @@ class PortablePackageConsoleTests(unittest.TestCase):
             self.assertTrue(verify_package(directory, archive))
             self.assertEqual((directory / 'MCP使用说明.md').read_text(encoding='utf-8'),
                              '中文说明\n[游戏](游戏支持说明.md)')
-            self.assertEqual((directory / '游戏支持说明.md').read_text(encoding='utf-8'), '游戏支持表')
+            self.assertEqual((directory / '游戏支持说明.md').read_text(encoding='utf-8'),
+                             '游戏支持表\n[RE9](https://github.com/Monkeysama/MMTR-Workbench/blob/main/docs/re9-support.md)')
             guide = (directory / '使用说明.md').read_text(encoding='utf-8')
             self.assertIn('](MCP使用说明.md)', guide)
             self.assertIn('](游戏支持说明.md)', guide)
