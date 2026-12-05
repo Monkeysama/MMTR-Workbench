@@ -305,8 +305,11 @@ def texture_tables(document, layout, record_index):
         shaders.update(ref['shader_index'] for ref in record['shader_references'] if ref['stage'] == 'ps')
         if not material_names.intersection(names[x] for x in offsets):
             continue
-        if record['per_stage_counts_raw']['srvs'][5] or not any(ref['stage'] == 'ps' for ref in record['shader_references']):
-            raise EditError('材质纹理表包含未支持的计算阶段或没有PS。')
+        if record['per_stage_counts_raw']['srvs'][5]:
+            raise EditError('材质纹理表包含未支持的计算阶段。')
+        # 没有 PS 的记录（阴影、只写深度的 VS 记录）不读新增纹理：保留原表与绑定，不追加。
+        if not any(ref['stage'] == 'ps' for ref in record['shader_references']):
+            continue
         tables.setdefault(offsets, []).append(record['index'])
     return tables, shaders
 
@@ -443,6 +446,10 @@ def extend_material_interface(document, material, dll, *, parameter=None, textur
             if proofs:
                 native_proofs[index] = proofs
             has_texture = index in fixed_candidates and not proofs
+            # 不声明任何 SRV 的 PS（不读材质纹理）不追加声明；所在记录仍随同组 PS 换表。
+            if has_texture:
+                root = re.search(r'^!dx.resources = !\{!(\d+)\}$', ir, re.M)
+                has_texture = bool(root and re.search(r'^!' + root[1] + r' = !\{!\d+,', ir, re.M))
             if has_texture:
                 fixed_shaders.add(index)
             counters['analyzed_shaders'] += 1
@@ -591,11 +598,11 @@ def extend_material_interface(document, material, dll, *, parameter=None, textur
         by_record = {}
         for index in records:
             ps = [ref['shader_index'] for ref in info['records'][index]['shader_references'] if ref['stage'] == 'ps']
-            if all(shader in native_proofs for shader in ps):
+            if not any(shader in fixed_shaders for shader in ps):
                 continue
-            if not all(shader in fixed_shaders for shader in ps):
+            if any(shader in native_proofs for shader in ps):
                 raise EditError('共享记录的固定/动态纹理策略不一致。')
-            used = {registers[ref['shader_index']] for ref in info['records'][index]['shader_references'] if ref['stage'] == 'ps'}
+            used = {registers[shader] for shader in ps if shader in fixed_shaders}
             if len(used) != 1:
                 raise EditError('共享记录的新增纹理寄存器不唯一。')
             by_record[str(index)] = used.pop()
