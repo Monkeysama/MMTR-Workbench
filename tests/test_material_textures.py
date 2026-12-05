@@ -74,6 +74,44 @@ def source_with(blobs, fixed_index=None):
     return bytes(data)
 
 
+def fixed_stage_source(blobs, stage):
+    """五组固定表记录共享材质名称；第二条按真实阶段持有独立绑定，允许表中资源未被 Shader 使用。"""
+    raw = source_with(blobs, fixed_index=0)
+    info = Document(raw, Path('MaterialShader/test.mmtr.240906211')).info
+    prefix = bytearray(raw[:info['shader_start']])
+    stage_index = {'vs': 0, 'ps': 4, 'cs': 5}[stage]
+    field = {'vs': 8, 'ps': 0x30, 'cs': 0x38}[stage]
+    bindings = {}
+    for binding_field in (0x68, 0x88):
+        pointer = struct.unpack_from('<Q', raw, 16+binding_field)[0]
+        row = bytearray(raw[pointer:pointer+8])
+        register = row[4]
+        row[:6] = bytes(6)
+        row[stage_index], row[6] = register, 1 << stage_index
+        bindings[binding_field] = len(prefix)
+        prefix.extend(row)
+    delta = len(prefix)-info['shader_start']
+    struct.pack_into('<Q', prefix, 8, len(prefix))
+    material_table = struct.unpack_from('<Q', raw, 16+0x90)[0]
+    for record in info['records']:
+        base = record['offset']
+        struct.pack_into('<Q', prefix, base+0x90, material_table)
+        ref = record['shader_references'][0]
+        struct.pack_into('<Q', prefix, base+0x30, ref['offset']+delta)
+        if record['index'] % len(blobs) != 1:
+            continue
+        struct.pack_into('<Q', prefix, base+0x30, 0)
+        struct.pack_into('<I', prefix, base+0xcc, 0)
+        struct.pack_into('<Q', prefix, base+field, ref['offset']+delta)
+        struct.pack_into('<I', prefix, base+0xb8+(field-8)//2, ref['size'])
+        for binding_field, pointer in bindings.items():
+            struct.pack_into('<Q', prefix, base+binding_field, pointer)
+        for count_field in (0xd8, 0xe4):
+            prefix[base+count_field:base+count_field+6] = bytes(6)
+            prefix[base+count_field+stage_index] = 1
+    return bytes(prefix)+raw[info['shader_start']:]
+
+
 @unittest.skipUnless(DXC.is_file(), '本地原生 DXC 不可用')
 class NativeTextureTests(unittest.TestCase):
     @classmethod
@@ -96,6 +134,60 @@ class NativeTextureTests(unittest.TestCase):
 
     def apply(self, service, actions):
         return service.handle({'op': 'material_apply', 'actions': actions, 'record_index': 0, 'dll': str(DXC)})
+
+    def assert_fixed_stage_skipped(self, blob, stage):
+        """连续追加只改固定 PS；同表的其它阶段／无 SRV PS 保持载荷、绑定和状态，MDF 仍同步。"""
+        fixed = compile_hlsl(str(DXC), FIXED, 'main', 'ps_6_0')[0]
+        source = fixed_stage_source([fixed, blob], stage)
+        service = self.service()
+        service.doc = Document(source, service.doc.source)
+        before = service.doc.info
+        added = []
+        for names in (('MapA', 'MapB'), ('MapC',)):
+            added.extend(names)
+            report = self.apply(service, [{'action': 'texture', 'name': name} for name in names])['interface_sync']
+            self.assertEqual((report['srv_records'], report['changed_shaders']), (5, 1))
+            self.assertTrue(report['validation']['valid'])
+            output = service.doc.build()[0]
+            reopened = Document(output, service.doc.source)
+            self.assertEqual(reopened.shader_bytes(1), blob)
+            self.assertFalse(reopened.integrity['name_hash_mismatches'])
+            self.assertFalse(reopened.integrity['shader_trailer_mismatches'])
+            for old, new in zip(before['records'], reopened.info['records']):
+                base = old['offset']
+                if old['index'] % 2 == 1:
+                    self.assertEqual(new['metadata_tables']['srvs'], old['metadata_tables']['srvs'])
+                    self.assertEqual(output[base+0x40:base+0xb8], source[base+0x40:base+0xb8])
+                    self.assertEqual(output[base+0xd4:base+0x110], source[base+0xd4:base+0x110])
+                else:
+                    self.assertEqual(len(new['metadata_tables']['srvs']), len(old['metadata_tables']['srvs'])+len(added))
+            for material in MdfDocument(service.mdf.build()[0]).materials:
+                self.assertEqual([t['name'] for t in material['textures']], ['BaseMap']+added)
+
+    def test_fixed_texture_skips_vertex_only_records(self):
+        code = '''cbuffer UserMaterial:register(b0){float4 VAR_Value;};
+Texture2D<float4> BaseMap:register(t3);
+float4 main(uint i:SV_VertexID):SV_Position{return BaseMap.Load(int3(i,0,0))+VAR_Value;}'''
+        blob = compile_hlsl(str(DXC), code, 'main', 'vs_6_0')[0]
+        self.assert_fixed_stage_skipped(blob, 'vs')
+
+    def test_fixed_texture_skips_pixel_shaders_without_srv_declarations(self):
+        code = '''cbuffer UserMaterial:register(b0){float4 VAR_Value;};
+float4 main(float4 p:SV_Position):SV_Target{return VAR_Value;}'''
+        blob, _, ir = compile_hlsl(str(DXC), code, 'main', 'ps_6_0')
+        self.assertFalse(any(row.split()[1] == 'texture' for row in reflection(ir)['resource_binding_rows']))
+        self.assert_fixed_stage_skipped(blob, 'ps')
+
+    def test_fixed_texture_compute_binding_still_rejects_and_rolls_back(self):
+        fixed = compile_hlsl(str(DXC), FIXED, 'main', 'ps_6_0')[0]
+        compute = compile_hlsl(str(DXC), '[numthreads(1,1,1)] void main(){}', 'main', 'cs_6_0')[0]
+        service = self.service()
+        service.doc = Document(fixed_stage_source([fixed, compute], 'cs'), service.doc.source)
+        before = service.doc.build()[0], service.mdf.build()[0]
+        with self.assertRaisesRegex(EditError, '计算阶段'):
+            self.apply(service, [{'action': 'texture', 'name': 'Rejected'}])
+        self.assertEqual((service.doc.build()[0], service.mdf.build()[0]), before)
+        self.assertFalse(service.doc.dirty)
 
     def test_legacy_modern_and_heap_prove_actual_mdf_slot(self):
         for _, _, ir in self.compiled:

@@ -140,13 +140,17 @@ class CorpusTests(unittest.TestCase):
 @unittest.skipUnless(VARIATION.is_dir(), 'Local Variation research corpus unavailable')
 class TransparentVariationTests(unittest.TestCase):
     def test_vfx_transparent_family_stops_at_declared_record_table(self):
-        """VFX Transparent 的记录后 metadata 不能被误读为第 337 条 pass。"""
+        """四／五组 VFX Transparent 都按文件头结束记录表，不能把后续 metadata 继续读作 pass。"""
         files = sorted(VARIATION.glob('VFX_Transparent*.mmtr.*'))
         self.assertTrue(files)
         for path in files:
             with self.subTest(path=path.name):
                 document = Document.open(path)
-                self.assertEqual(document.info['record_count'], 336)
+                groups, records_per_group = struct.unpack_from('<HH', document.original, 4)
+                expected_records = groups*records_per_group
+                self.assertIn(groups, (4, 5))
+                self.assertEqual(document.info['record_count'], expected_records)
+                self.assertEqual(document.info['record_end'], 16+expected_records*0x110)
                 self.assertEqual(document.info['shader_count'], 165)
                 rebuilt, report = document.build()
                 self.assertEqual(rebuilt, document.original)
