@@ -4,6 +4,7 @@
 未知地址、aggregate 消费或布局末尾外读取均拒绝，不根据反射缺失推断未受影响。
 """
 from dataclasses import dataclass
+from functools import cache
 import re
 
 from .dxil_sources import ensure_graph, handle_sources, parse
@@ -55,8 +56,8 @@ def material_header():
 # RE4 的可见性缓冲/网格变体经 Instances 读取 BindlessBuffer 中的网格表，不是材质参数：
 #   行 = ((((X >> 16) & 255) + 1) >> 1) + Instances[i].字节52 / 16
 # （8 字节表头后每项 8 字节，按项号奇偶取 x 或 z），读出的子网格记录地址再 >> 4 读取后续行。
-# 只接受这一确切形态，以及只以其读出值（extractvalue 或两者之间的 select）为基址的链式读取；其它形态照常识别或拒绝。
-def _mesh_table_reads(definitions, origins):
+# 只有表行本身必定不是材质数据。反射与奇偶选择共同证明的 x/z 后续行仍按材质读取。
+def _mesh_table_reads(definitions, origins, ir=''):
     def text(value):
         return definitions.get(value, {}).get('text', '')
 
@@ -67,28 +68,60 @@ def _mesh_table_reads(definitions, origins):
         shape = re.fullmatch(r'lshr i32 (%\w+), 1', text(value))
         shape = shape and re.fullmatch(r'add nuw nsw i32 (%\w+), 1', text(shape[1]))
         shape = shape and re.fullmatch(r'and i32 (%\w+), 255', text(shape[1]))
-        return bool(shape and re.fullmatch(r'lshr i32 %\w+, 16', text(shape[1])))
+        return shape[1] if shape and re.fullmatch(r'lshr i32 %\w+, 16', text(shape[1])) else None
 
     def instance_base(value):
         shape = re.fullmatch(r'sdiv i32 (%\w+), 16', text(value))
         shape = shape and re.fullmatch(r'extractvalue %dx.types.ResRet.i32 (%\w+), 0', text(shape[1]))
         load = shape and re.fullmatch(_RAW, text(shape[1]))
-        return bool(load and buffer(load[1]) == 'Instances' and load[3] == '52')
+        return load[0] if load and buffer(load[1]) == 'Instances' and load[3] == '52' else None
 
     loads = {value: load for value, row in definitions.items()
              if (load := re.fullmatch(_RAW, row['text'])) and buffer(load[1]) == 'BindlessBuffer' and load[3] == '0'}
-    result = set()
+    table_keys = {}
     for value, load in loads.items():
         add = re.fullmatch(r'add nsw i32 (%\w+), (%\w+)', text(load[2]))
-        if add and any(mesh_row(a) and instance_base(b) for a, b in ((add[1], add[2]), (add[2], add[1]))):
-            result.add(value)
+        if add:
+            for a, b in ((add[1], add[2]), (add[2], add[1])):
+                key = mesh_row(a)
+                instance = key and instance_base(b)
+                if instance:
+                    table_keys[value] = (key, instance)
+    result = set(table_keys)
 
+    # RE4 的 Instances.material 是表地址。表项由偏移 52 与子网格索引定位，
+    # 同一索引的奇数项取 x、偶数项取 z；选出的字节地址再换算成材质行号。
+    material_ptrs = set()
+    if table_keys and 52 in _resource_fields(ir, _MATERIAL_FIELD).get('Instances', ()):
+        for value, row in definitions.items():
+            pick = re.fullmatch(r'select i1 (%\w+), i32 (%\w+), i32 (%\w+)', row['text'])
+            if not pick:
+                continue
+            x = re.fullmatch(r'extractvalue %dx\.types\.ResRet\.i32 (%\w+), 0', text(pick[2]))
+            z = re.fullmatch(r'extractvalue %dx\.types\.ResRet\.i32 (%\w+), 2', text(pick[3]))
+            if not x or not z or x[1] != z[1] or x[1] not in table_keys:
+                continue
+            odd = re.fullmatch(r'icmp ne i32 (%\w+), 0', text(pick[1]))
+            key, instance = table_keys[x[1]]
+            if odd and text(odd[1]) == f'and i32 {key}, 1':
+                if not (instance.endswith(', i8 1, i32 4)') and text(x[1]).endswith(', i8 15, i32 4)')):
+                    raise ValueError('RE4 材质地址表的读取掩码未经验证。')
+                material_ptrs.add(value)
+
+    @cache
     def from_mesh(value):
+        if value in material_ptrs:
+            # 已证明的指针仅可直接换算成行号，不能据此推断另一层选择的两个分支。
+            raise ValueError('RE4 材质地址再次参与选择，不能证明最终表基址。')
         lane = re.fullmatch(r'extractvalue %dx.types.ResRet.i32 (%\w+), [0-3]', text(value))
         if lane:
             return lane[1] in result
         pick = re.fullmatch(r'select i1 %\w+, i32 (%\w+), i32 (%\w+)', text(value))
-        return bool(pick and from_mesh(pick[1]) and from_mesh(pick[2]))
+        if not pick:
+            return False
+        # 两边都检查，避免左支未知时忽略右支的材质地址。
+        left, right = from_mesh(pick[1]), from_mesh(pick[2])
+        return left and right
 
     # 鬼武者：地址（字节）= ((((X >> 16) & 255) + 1) >> 1) << 4 + Instances[i].字节52，再 >> 4 为行；
     # 读出的 lane 是材质数据地址，其后的读取是材质读取，不做链式排除。
@@ -107,18 +140,25 @@ def _mesh_table_reads(definitions, origins):
 
     changed = bool(result)
     while changed:
+        # 每轮只复用本轮结果，上一轮刚证明的表项在本轮可充当下一级来源。
+        from_mesh.cache_clear()
         changed = False
         for value, load in loads.items():
             if value in result:
                 continue
             add = re.fullmatch(r'(?:add(?: nuw)?(?: nsw)?|or) i32 (%\w+), \d+', text(load[2]))
             base = re.fullmatch(r'lshr i32 (%\w+), 4', text(add[1] if add else load[2]))
+            if base and base[1] in material_ptrs:
+                if add and add[0].startswith('or '):
+                    raise ValueError('RE4 材质表的 OR 地址未证明与加法等价。')
+                continue
             if base and from_mesh(base[1]):
                 result.add(value)
                 changed = True
     return result | oni
 
 
+_MATERIAL_FIELD = re.compile(r'^;\s+int material;\s+; Offset:\s+(\d+)\s*$', re.M)
 _GEOMETRY_FIELD = re.compile(r'^;\s+u?int (?:geometry|geometryByteOffset);\s+; Offset:\s+(\d+)\s*$', re.M)
 _BIND_INFO = re.compile(r'^; Resource bind info for (\w+)\s*$', re.M)
 _FIELD_LOAD = re.compile(r'call %dx\.types\.ResRet\.i32 @dx\.op\.rawBufferLoad\.i32\(i32 139, '
@@ -127,17 +167,22 @@ _ROW_LOAD = re.compile(r'call %dx\.types\.ResRet\.i32 @dx\.op\.rawBufferLoad\.i3
                        r'%dx\.types\.Handle (%[\w.]+), i32 (%[\w.]+), i32 0, i8 \d+, i32 4\)')
 
 
-def geometry_fields(ir):
-    """反射中各结构化资源元素的几何字段偏移 {资源名: {偏移}}；只认 geometry / geometryByteOffset 两个名称。"""
+def _resource_fields(ir, pattern):
+    """仅在各资源自己的反射结构中查找具名字段。"""
     marks = list(_BIND_INFO.finditer(ir))
     stop = ir.find('; Resource Bindings:')
     fields = {}
     for i, mark in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else (stop if stop > mark.start() else len(ir))
-        offsets = {int(offset) for offset in _GEOMETRY_FIELD.findall(ir[mark.start():end])}
+        offsets = {int(offset) for offset in pattern.findall(ir[mark.start():end])}
         if offsets:
             fields[mark[1]] = offsets
     return fields
+
+
+def geometry_fields(ir):
+    """反射中各结构化资源元素的几何字段偏移，只认 geometry / geometryByteOffset。"""
+    return _resource_fields(ir, _GEOMETRY_FIELD)
 
 
 # RE9 光追与 meshlet：实例结构的 geometry* 字段给出几何记录在 BindlessBuffer 中的字节地址或 heap 下标。
@@ -211,7 +256,7 @@ def material_reads(ir, *, include_static=False, graph=None, header_bytes=None):
             handles[key] = 'raw' if name == 'BindlessBuffer' else 'instance'
         elif include_static and name == 'UserMaterial' and origin.get('binding', {}).get('resource_class') == 2:
             handles[key] = 'static'
-    mesh = _mesh_table_reads(definitions, origins) | geometry_loads(ir, definitions, origins)
+    mesh = _mesh_table_reads(definitions, origins, ir) | geometry_loads(ir, definitions, origins)
     result = []
     for value, row in definitions.items():
         text = row['text']

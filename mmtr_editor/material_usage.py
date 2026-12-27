@@ -7,7 +7,9 @@
 import hashlib
 import re
 
-from .dxil_sources import parse, handle_sources
+from .dxil_sources import parse_graph, handle_sources
+from .material_markers import material_marker_reads
+from .model import EditError
 from .material_addresses import _mesh_table_reads, geometry_loads, material_reads
 
 _STATIC_CB = re.compile(r'call %dx\.types\.CBufRet\.(i32|f32|f16|i16) @dx\.op\.cbufferLoadLegacy\.\1\('
@@ -154,14 +156,26 @@ def _material_handle_gaps(definitions, uses, origins, recognized_loads, cbuffer_
 
 # 单个 Shader 的读取：record 为材质记录字节偏移（参数区与尾部字段），cbuffer 为静态 UserMaterial 偏移；
 # record_handles 为其值流入 createHandleFromHeap 的记录偏移。
-def _function_input_reads(ir, cbuffer_name, header_bytes=0):
-    definitions, uses, _ = parse(ir)
+def _function_input_reads(ir, cbuffer_name, header_bytes=0, *, marker_check=None):
+    graph = parse_graph(ir)
+    definitions, uses = graph.definitions, graph.uses
     result = {'record': set(), 'record_handles': set(), 'instance': set(), 'cbuffer': set(), 'textures': set(),
               'errors': []}
     recognized_loads = set()
     try:
-        for read in material_reads(ir, header_bytes=header_bytes):
-            recognized_loads.add(read['ssa'])
+        reads = material_reads(ir, graph=graph, header_bytes=header_bytes)
+        recognized_loads.update(read['ssa'] for read in reads)
+        if marker_check is not None:
+            # 只在当前函数内扣除可证明的标记读取。其他函数或 Shader 即使访问同一偏移也须独立验证。
+            layout, components = marker_check
+            try:
+                reads, guards = material_marker_reads(ir, layout, components, reads, graph=graph)
+            except EditError:
+                # 保留全部原始读取，未知尾部继续使覆盖不完整。
+                pass
+            else:
+                result['verified_marker_reads'] = len(guards)
+        for read in reads:
             for extract in read['extracts']:
                 # 无消费者的 extractvalue 不代表实际取值。
                 if uses.get(extract['ssa']):
@@ -178,7 +192,12 @@ def _function_input_reads(ir, cbuffer_name, header_bytes=0):
     material_loads = set(recognized_loads)
     # 网格表读取已由 _mesh_table_reads 按确切形态证明，读出的是材质数据地址而非 MDF 字段；
     # 其后基于该地址的读取仍由 material_reads 识别，这里只把网格表读取本身计为已覆盖的消费者。
-    recognized_loads |= _mesh_table_reads(definitions, origins)
+    try:
+        recognized_loads |= _mesh_table_reads(definitions, origins, ir)
+    except ValueError as exc:
+        # material_reads 也验证了同一张表，保留一次错误及后续可独立识别的具名绑定。
+        if ('record', str(exc)) not in result['errors']:
+            result['errors'].append(('record', str(exc)))
     # 几何记录读取（实例结构 geometry* 字段及其 BindlessBuffer 行）不是材质字段，同样计为已覆盖。
     geometry = geometry_loads(ir, definitions, origins)
     recognized_loads |= geometry
@@ -229,7 +248,7 @@ def _function_input_reads(ir, cbuffer_name, header_bytes=0):
 
 
 # SSA 名称只在函数内有意义；反射绑定为模块共享，函数正文逐个独立分析后合并。
-def shader_input_reads(ir, cbuffer_name='UserMaterial', header_bytes=0):
+def shader_input_reads(ir, cbuffer_name='UserMaterial', header_bytes=0, *, marker_check=None):
     bindings = '\n'.join(line for line in ir.splitlines() if line.startswith('; '))
     functions = re.findall(r'^define .*?^}', ir, flags=re.M | re.S)
     result = {'record': set(), 'record_handles': set(), 'instance': set(), 'cbuffer': set(), 'textures': set(),
@@ -237,9 +256,11 @@ def shader_input_reads(ir, cbuffer_name='UserMaterial', header_bytes=0):
     if not functions:
         result['errors'].append(('all', '没有可独立分析的 DXIL 函数。'))
     for body in functions:
-        reads = _function_input_reads(bindings+'\n'+body, cbuffer_name, header_bytes)
+        reads = _function_input_reads(bindings+'\n'+body, cbuffer_name, header_bytes, marker_check=marker_check)
         for key, values in reads.items():
-            if key == 'errors':
+            if key == 'verified_marker_reads':
+                result[key] = result.get(key, 0) + values
+            elif key == 'errors':
                 result[key].extend(values)
             else:
                 result[key].update(values)
@@ -255,12 +276,21 @@ def material_input_usage(document, material, layout, disassemble):
     info = document.current_info()
     record_reads, record_handles, cbuffer_reads, named_textures = {}, {}, {}, {}
     failures, seen = [], {}
+    # 仅对无重定向的 Wilds 使用真实 MDF 分量数。参数区字节数包含填充，不能代替分量数。
+    marker_check = None
+    redirected = any(material.get('mmtrs') or ())
+    props = material['properties']
+    if (info.get('game') == 'MHWilds' and not redirected and not layout.header_bytes
+            and all(type(p.get('count')) is int and p['count'] > 0 and p['count'] * 4 == p['byte_size']
+                    for p in props)):
+        marker_check = (layout, sum(p['count'] for p in props))
     for shader in info['shaders']:
         payload = document.shader_bytes(shader['index'])
         key = hashlib.sha256(payload).digest()
         if key not in seen:
             try:
-                seen[key] = shader_input_reads(disassemble(payload), header_bytes=layout.header_bytes)
+                seen[key] = shader_input_reads(disassemble(payload), header_bytes=layout.header_bytes,
+                                               marker_check=marker_check)
             except Exception as exc:  # 反汇编失败的 Shader 使两类结果都不完整。
                 seen[key] = {'errors': [('all', str(exc))]}
         reads = seen[key]
@@ -287,7 +317,6 @@ def material_input_usage(document, material, layout, disassemble):
     parameters_complete = not failures
     tail_complete = not any(f['scope'] in ('record', 'all') for f in failures)
     notes = []
-    redirected = any(material.get('mmtrs') or ())
     if redirected:
         # MMTRS（shader LOD 重定向）改变尾部字段顺序与起点，当前布局模型不覆盖。
         tail_complete = False
@@ -333,7 +362,8 @@ def material_input_usage(document, material, layout, disassemble):
         'parameter_bytes': layout.parameter_bytes,
         'shaders_analyzed': len(seen),
         'shader_count': len(info['shaders']),
-        'coverage': {'scope': 'recognized_dxil_reads', 'deletion_supported': False},
+        'coverage': {'scope': 'recognized_dxil_reads', 'deletion_supported': False,
+                     'verified_marker_reads': sum(r.get('verified_marker_reads', 0) for r in seen.values())},
         'complete': {'parameters': parameters_complete, 'textures': tail_complete},
         'parameters': parameters,
         'textures': tail_rows(layout.texture_names, True),
